@@ -1,0 +1,268 @@
+
+import os
+import sqlite3
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, ContextTypes, filters
+)
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB = "looksyy.db"
+
+logging.basicConfig(level=logging.INFO)
+
+def db():
+    return sqlite3.connect(DB)
+
+def init_db():
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT, price INTEGER, sizes TEXT, stock INTEGER, photo TEXT
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, product TEXT, size TEXT, customer TEXT,
+            phone TEXT, city TEXT, branch TEXT, status TEXT DEFAULT 'Нове'
+        )""")
+
+def is_admin(user_id):
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+def menu():
+    return ReplyKeyboardMarkup(
+        [["🛍 Каталог", "📦 Мої замовлення"],
+         ["🚚 Доставка й оплата", "☎️ Підтримка"]],
+        resize_keyboard=True
+    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Вітаємо в Looksyy.store! 🖤\nОбирай, що тебе цікавить:",
+        reply_markup=menu()
+    )
+
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"Твій Telegram ID: {update.effective_user.id}\n"
+        "Це число знадобиться для налаштування адміністратора."
+    )
+
+async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Доступ лише для адміністратора.")
+        return
+    keyboard = [["➕ Додати товар"], ["📋 Замовлення"], ["🏠 Меню"]]
+    await update.message.reply_text(
+        "Панель адміністратора Looksyy.store",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    )
+
+async def show_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with db() as con:
+        products = con.execute(
+            "SELECT id, name, price, stock FROM products ORDER BY id DESC"
+        ).fetchall()
+
+    if not products:
+        await update.message.reply_text("Каталог поки порожній. Скоро тут з'являться товари 🖤")
+        return
+
+    for pid, name, price, stock in products:
+        text = f"{name}\nЦіна: {price} грн\nНаявність: {stock} шт."
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Замовити", callback_data=f"buy:{pid}")
+        ]])
+        await update.message.reply_text(text, reply_markup=keyboard)
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data
+
+    if data.startswith("buy:"):
+        pid = int(data.split(":")[1])
+        with db() as con:
+            product = con.execute(
+                "SELECT name, price, sizes, stock FROM products WHERE id=?",
+                (pid,)
+            ).fetchone()
+        if not product or product[3] <= 0:
+            await q.message.reply_text("На жаль, товару зараз немає в наявності.")
+            return
+        context.user_data["order"] = {"pid": pid, "product": product[0]}
+        context.user_data["step"] = "size"
+        await q.message.reply_text(
+            f"Товар: {product[0]}\nРозміри: {product[2]}\n"
+            "Напиши потрібний розмір:"
+        )
+
+async def message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.message
+    text = msg.text or ""
+
+    if text == "🛍 Каталог":
+        await show_catalog(update, context)
+        return
+    if text == "📦 Мої замовлення":
+        with db() as con:
+            rows = con.execute(
+                "SELECT id, product, status FROM orders WHERE user_id=? ORDER BY id DESC",
+                (user.id,)
+            ).fetchall()
+        if not rows:
+            await msg.reply_text("У тебе поки немає замовлень.")
+        else:
+            await msg.reply_text("\n".join(
+                [f"Замовлення №{r[0]} — {r[1]} — {r[2]}" for r in rows]
+            ))
+        return
+    if text == "🚚 Доставка й оплата":
+        await msg.reply_text(
+            "Доставка: Нова пошта.\n"
+            "Оплата та деталі замовлення узгоджуються з менеджером."
+        )
+        return
+    if text == "☎️ Підтримка":
+        await msg.reply_text("Напиши менеджеру магазину: @looksyyy")
+        return
+    if text == "🏠 Меню":
+        context.user_data.clear()
+        await msg.reply_text("Головне меню:", reply_markup=menu())
+        return
+
+    if text == "➕ Додати товар" and is_admin(user.id):
+        context.user_data["step"] = "add_photo"
+        await msg.reply_text("Надішли фотографію товару.")
+        return
+    if text == "📋 Замовлення" and is_admin(user.id):
+        with db() as con:
+            rows = con.execute(
+                "SELECT id, product, customer, phone, city, branch, status "
+                "FROM orders ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        if not rows:
+            await msg.reply_text("Замовлень поки немає.")
+        for r in rows:
+            await msg.reply_text(
+                f"№{r[0]} — {r[1]}\nКлієнт: {r[2]}\nТелефон: {r[3]}\n"
+                f"Місто: {r[4]}\nВідділення: {r[5]}\nСтатус: {r[6]}"
+            )
+        return
+
+    step = context.user_data.get("step")
+
+    if step == "add_photo" and is_admin(user.id):
+        if not msg.photo:
+            await msg.reply_text("Надішли саме фотографію товару.")
+            return
+        context.user_data["new_product"] = {"photo": msg.photo[-1].file_id}
+        context.user_data["step"] = "add_name"
+        await msg.reply_text("Напиши назву товару.")
+        return
+
+    if step == "add_name" and is_admin(user.id):
+        context.user_data["new_product"]["name"] = text
+        context.user_data["step"] = "add_price"
+        await msg.reply_text("Вкажи ціну в гривнях (лише число).")
+        return
+
+    if step == "add_price" and is_admin(user.id):
+        if not text.isdigit():
+            await msg.reply_text("Введи ціну цифрами, наприклад 1200.")
+            return
+        context.user_data["new_product"]["price"] = int(text)
+        context.user_data["step"] = "add_sizes"
+        await msg.reply_text("Вкажи доступні розміри, наприклад S, M, L або One Size.")
+        return
+
+    if step == "add_sizes" and is_admin(user.id):
+        context.user_data["new_product"]["sizes"] = text
+        context.user_data["step"] = "add_stock"
+        await msg.reply_text("Скільки одиниць товару є в наявності?")
+        return
+
+    if step == "add_stock" and is_admin(user.id):
+        if not text.isdigit():
+            await msg.reply_text("Введи кількість цифрами.")
+            return
+        p = context.user_data["new_product"]
+        with db() as con:
+            con.execute(
+                "INSERT INTO products(name,price,sizes,stock,photo) VALUES(?,?,?,?,?)",
+                (p["name"], p["price"], p["sizes"], int(text), p["photo"])
+            )
+        context.user_data.clear()
+        await msg.reply_text("Товар додано до каталогу! 🛍")
+        return
+
+    if step == "size":
+        context.user_data["order"]["size"] = text
+        context.user_data["step"] = "customer"
+        await msg.reply_text("Напиши ім'я та прізвище отримувача.")
+        return
+    if step == "customer":
+        context.user_data["order"]["customer"] = text
+        context.user_data["step"] = "phone"
+        await msg.reply_text("Вкажи номер телефону.")
+        return
+    if step == "phone":
+        context.user_data["order"]["phone"] = text
+        context.user_data["step"] = "city"
+        await msg.reply_text("Напиши місто доставки.")
+        return
+    if step == "city":
+        context.user_data["order"]["city"] = text
+        context.user_data["step"] = "branch"
+        await msg.reply_text("Вкажи номер або адресу відділення Нової пошти.")
+        return
+    if step == "branch":
+        o = context.user_data["order"]
+        with db() as con:
+            cur = con.execute(
+                "INSERT INTO orders(user_id,product,size,customer,phone,city,branch) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (user.id, o["product"], o["size"], o["customer"],
+                 o["phone"], o["city"], text)
+            )
+            order_id = cur.lastrowid
+        await msg.reply_text(
+            f"Дякуємо! Замовлення №{order_id} прийняте 🖤\n"
+            "Менеджер зв'яжеться з тобою для підтвердження.",
+            reply_markup=menu()
+        )
+        if ADMIN_ID:
+            await context.bot.send_message(
+                ADMIN_ID,
+                f"🛍 НОВЕ ЗАМОВЛЕННЯ №{order_id}\n"
+                f"Товар: {o['product']}\nРозмір: {o['size']}\n"
+                f"Клієнт: {o['customer']}\nТелефон: {o['phone']}\n"
+                f"Місто: {o['city']}\nВідділення: {text}"
+            )
+        context.user_data.clear()
+        return
+
+    await msg.reply_text("Обери потрібний розділ у меню 👇", reply_markup=menu())
+
+async def photo_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Photos are attached to products; this handler is reserved for future extensions.
+    await message(update, context)
+
+def main():
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN is not configured in hosting secrets.")
+    init_db()
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("myid", myid))
+    app.add_handler(CommandHandler("admin", admin))
+    app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
