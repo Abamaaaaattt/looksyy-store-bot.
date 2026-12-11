@@ -1,0 +1,1 @@
+# looksyy-store-bot.
